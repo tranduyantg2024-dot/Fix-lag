@@ -1,0 +1,1708 @@
+-- FpsMenu: LocalScript, đặt trong StarterPlayer > StarterPlayerScripts
+local Players = game:GetService("Players")
+local RunService = game:GetService("RunService")
+local Lighting = game:GetService("Lighting")
+local UserInputService = game:GetService("UserInputService")
+local Stats = game:GetService("Stats")
+local TweenService = game:GetService("TweenService")
+local SoundService = game:GetService("SoundService")
+local player = Players.LocalPlayer
+local playerGui = player:WaitForChild("PlayerGui")
+
+local FPS_CAO = 45   -- từ mức này: cầu vồng
+local FPS_THAP = 20  -- dưới mức này: đỏ, ở giữa: vàng
+local BATCH = 300    -- số vật thể xử lý mỗi khung hình (máy yếu thì giảm)
+
+local TAM_NHIN = { 500, 350, 250, 150, 80 } -- các mức tầm nhìn (stud)
+local khoangCach = 350 -- "Ẩn ... ở xa": xa hơn mức này thì ẩn
+local khoangCachCu = nil
+local paintRange = nil -- tô màu nút tầm nhìn (gán ở phần giao diện)
+local BATCH_XA = 2000 -- số vật kiểm tra khoảng cách mỗi khung hình
+
+local function setDistance(value)
+	khoangCach = value
+	if paintRange then paintRange() end
+end
+local FPS_TU_DONG = 30 -- "Tự bật": FPS thấp hơn mức này thì bật nhóm cơ bản
+local CHI_TIET_NHO = 3 -- vật có đường chéo dưới mức này (stud) là chi tiết nhỏ
+local FOV_HEP = 55 -- góc nhìn khi bật "Thu hẹp góc nhìn"
+-- MỚI: tên (chữ thường) để nhận ra cây cỏ và hiệu ứng, thêm tên trong map của bạn vào đây
+local TEN_CAY_CO = { "leaf", "leaves", "grass", "bush", "flower", "foliage" }
+local TEN_THU_MUC_FX = { "effects", "fx", "vfx", "debris" }
+local PANEL_W, PANEL_H = 540, 320
+local PHIM_MENU = Enum.KeyCode.RightControl -- phím ẩn/hiện menu trên máy tính
+local ACCENT = Color3.fromRGB(112, 90, 250) -- màu giao diện mặc định
+local hud, crossGui, afkGui -- tạo ở phần giao diện
+local afkStart = 0
+local oldCameraCFrame = nil
+local AFK_CFRAME = CFrame.new(0, 100000, 0) * CFrame.Angles(math.rad(90), 0, 0)
+local afk, oldCameraType = false, nil
+local oldFov = nil
+local autoDone, lowCount = false, 0
+
+-- ===== LƯU / KHÔI PHỤC =====
+-- Nhiều chức năng có thể cùng giữ một thuộc tính: chỉ trả về giá trị gốc
+-- khi chức năng cuối cùng đang giữ nó đã tắt.
+local originals = {} -- obj -> prop -> { old, owners }
+
+local function set(group, obj, prop, value)
+	local props = originals[obj]
+	local entry = props and props[prop]
+	if entry then
+		obj[prop] = value
+	else
+		entry = { old = obj[prop], owners = {} }
+		obj[prop] = value -- lỗi thì dừng ở đây, chưa lưu gì
+		if not props then
+			props = {}
+			originals[obj] = props
+		end
+		props[prop] = entry
+	end
+	entry.owners[group] = { value }
+
+	local mine = group.saved[obj]
+	if not mine then
+		mine = {}
+		group.saved[obj] = mine
+	end
+	mine[prop] = true
+end
+
+local function restore(group, obj)
+	local mine = group.saved[obj]
+	if not mine then return end
+	group.saved[obj] = nil
+	local props = originals[obj]
+	if not props then return end
+
+	for prop in mine do
+		local entry = props[prop]
+		if entry then
+			entry.owners[group] = nil
+			local _, other = next(entry.owners)
+			local value = entry.old
+			if other then
+				value = other[1]
+			else
+				props[prop] = nil
+			end
+			pcall(function()
+				obj[prop] = value
+			end)
+		end
+	end
+	if not next(props) then originals[obj] = nil end
+end
+
+-- ẩn khối cùng hình dán trên nó (mặt, biển hiệu) để không còn hình lơ lửng
+local function hide(group, obj)
+	set(group, obj, "LocalTransparencyModifier", 1)
+	for _, child in obj:GetChildren() do
+		if child:IsA("Decal") then
+			set(group, child, "LocalTransparencyModifier", 1)
+		end
+	end
+end
+
+local function show(group, obj)
+	for _, child in obj:GetChildren() do
+		if child:IsA("Decal") then restore(group, child) end
+	end
+	restore(group, obj)
+end
+
+-- tìm nhân vật chứa vật này, kể cả khi vật nằm trong model con
+local function characterOf(obj)
+	local model = obj:FindFirstAncestorOfClass("Model")
+	while model do
+		if model:FindFirstChildOfClass("Humanoid") then return model end
+		model = model:FindFirstAncestorOfClass("Model")
+	end
+	return nil
+end
+
+local function inCharacter(obj)
+	return characterOf(obj) ~= nil
+end
+
+local function isOtherPlayer(obj)
+	local character = characterOf(obj)
+	if not character then return false end
+	local other = Players:GetPlayerFromCharacter(character)
+	return other ~= nil and other ~= player
+end
+
+local function isMine(obj)
+	local character = player.Character
+	return character ~= nil and (obj == character or obj:IsDescendantOf(character))
+end
+
+-- MỚI: tên của vật (hoặc 3 cấp cha) có trong danh sách không; exact = phải trùng cả tên
+local function nameHas(obj, words, exact)
+	for _ = 1, 4 do
+		if not obj or obj == workspace then break end
+		local name = string.lower(obj.Name)
+		for _, word in words do
+			if name == word or (not exact and string.find(name, word, 1, true)) then
+				return true
+			end
+		end
+		obj = obj.Parent
+	end
+	return false
+end
+
+-- ===== CHỨC NĂNG ẨN THEO KHOẢNG CÁCH =====
+local function farGroup(name, level, filter)
+	return {
+		name = name,
+		level = level,
+		apply = function(g, obj)
+			if obj:IsA("BasePart") and not obj:IsA("Terrain")
+				and not g.seen[obj] and filter(obj) then
+				g.seen[obj] = true
+				table.insert(g.parts, obj)
+			end
+		end,
+		loop = function(g, token)
+			local count = 0
+			while g.token == token do
+				local i = 1
+				while not afk and i <= #g.parts do
+					local part = g.parts[i]
+					if not part:IsDescendantOf(workspace) then
+						show(g, part)
+						g.seen[part] = nil
+						g.parts[i] = g.parts[#g.parts]
+						table.remove(g.parts)
+					else
+						-- trừ kích thước để sàn lớn dưới chân không bị ẩn
+						local camPos = workspace.CurrentCamera.CFrame.Position
+						local far = (part.Position - camPos).Magnitude - part.Size.Magnitude / 2
+							> khoangCach
+						if far then
+							if not g.saved[part] then
+								hide(g, part)
+							end
+						elseif g.saved[part] then
+							show(g, part)
+						end
+						i += 1
+					end
+					count += 1
+					if count % BATCH_XA == 0 then
+						task.wait()
+						if g.token ~= token then return end
+					end
+				end
+				task.wait(0.3)
+			end
+		end,
+	}
+end
+
+local speeds = {} -- hoạt ảnh đang bị đóng băng -> tốc độ cũ
+
+local autoGroup = {
+	name = "Tự bật khi FPS thấp",
+	level = 3,
+	toggled = function()
+		autoDone, lowCount = false, 0
+	end,
+}
+
+local farParts = farGroup("Ẩn vật ở xa", 2, function(obj)
+	return not inCharacter(obj)
+end)
+
+-- MỚI: tự chỉnh tầm nhìn theo FPS (xử lý ở phần đếm FPS)
+local rangeGroup = {
+	name = "Tầm nhìn tự động",
+	level = 3,
+	needs = farParts, -- bật kèm "Ẩn vật ở xa"
+}
+
+-- MỚI: SUPER ULTRA
+local ultraOn = false
+local truocSuper = nil
+local superGroup = {
+	name = "SUPER ULTRA",
+	level = 3,
+	master = true,
+	super = true,
+	toggled = function(on)
+		if on then
+			truocSuper = khoangCach
+			setDistance(80)
+		elseif ultraOn then -- hạ từ SUPER về ULTRA
+			setDistance(truocSuper or 150)
+		end
+	end,
+}
+
+-- TREO MÁY
+local afkGroup = {
+	name = "Treo máy (AFK)",
+	level = 4,
+	toggled = function(on)
+		local camera = workspace.CurrentCamera
+		afk = on
+		afkGui.Enabled = on
+		if on then
+			afkStart = os.clock()
+			oldCameraType, oldCameraCFrame = camera.CameraType, camera.CFrame
+			camera.CameraType = Enum.CameraType.Scriptable
+			camera.CFrame = AFK_CFRAME
+		else
+			camera.CameraType = oldCameraType or Enum.CameraType.Custom
+			if oldCameraCFrame then camera.CFrame = oldCameraCFrame end
+		end
+	end,
+}
+
+local GROUPS = {
+	{
+		name = "🚀 ULTRA FIX LAG",
+		master = true,
+		level = 2,
+		toggled = function(on)
+			ultraOn = on
+			if on then
+				khoangCachCu = khoangCach
+				setDistance(math.min(khoangCach, 150))
+			else
+				setDistance(khoangCachCu or 350)
+			end
+		end,
+		apply = function(g, obj)
+			if obj == Lighting then
+				set(g, obj, "EnvironmentDiffuseScale", 0)
+				set(g, obj, "EnvironmentSpecularScale", 0)
+			elseif obj:IsA("MeshPart") and not inCharacter(obj) then
+				set(g, obj, "TextureID", "")
+			elseif obj:IsA("SpecialMesh") and not inCharacter(obj) then
+				set(g, obj, "TextureId", "")
+			end
+		end,
+	},
+
+	-- ===== NHÓM CƠ BẢN =====
+	{
+		name = "Tắt hiệu ứng",
+		level = 1,
+		apply = function(g, obj)
+			if obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Beam")
+				or obj:IsA("Smoke") or obj:IsA("Fire") or obj:IsA("Sparkles") then
+				set(g, obj, "Enabled", false)
+			elseif obj:IsA("Explosion") or obj:IsA("ForceField") then
+				set(g, obj, "Visible", false)
+			end
+		end,
+	},
+	{
+		name = "Giảm ánh sáng",
+		level = 1,
+		apply = function(g, obj)
+			if obj == Lighting then
+				set(g, obj, "GlobalShadows", false)
+			elseif obj:IsA("PostEffect") or obj:IsA("Clouds") then
+				set(g, obj, "Enabled", false)
+			elseif obj:IsA("Atmosphere") then
+				set(g, obj, "Density", 0)
+			end
+		end,
+	},
+	{
+		name = "Đồ họa đơn giản",
+		level = 1,
+		apply = function(g, obj)
+			if obj:IsA("Terrain") then
+				set(g, obj, "WaterWaveSize", 0)
+				set(g, obj, "WaterWaveSpeed", 0)
+				set(g, obj, "WaterReflectance", 0)
+			elseif obj:IsA("BasePart") and not inCharacter(obj) then
+				-- giữ nguyên độ ma sát (ví dụ sàn băng) khi đổi vật liệu
+				set(g, obj, "CustomPhysicalProperties", obj.CurrentPhysicalProperties)
+				set(g, obj, "Material", Enum.Material.SmoothPlastic)
+				set(g, obj, "Reflectance", 0)
+			elseif obj:IsA("Decal") and not inCharacter(obj) then
+				set(g, obj, "Transparency", 1)
+			end
+		end,
+	},
+	{
+		name = "Bỏ bầu trời tùy chỉnh",
+		level = 1,
+		apply = function(g, obj)
+			if obj:IsA("Sky") then
+				set(g, obj, "Parent", nil)
+			end
+		end,
+	},
+	{
+		name = "Ẩn phụ kiện người khác",
+		level = 1,
+		apply = function(g, obj)
+			if obj:IsA("BasePart") and obj.Parent and obj.Parent:IsA("Accessory")
+				and not obj:FindFirstAncestor(player.Name) then
+				set(g, obj, "Transparency", 1)
+			end
+		end,
+	},
+	{
+		name = "Ẩn chữ nổi & tên",
+		level = 1,
+		ui = true, -- quét cả PlayerGui
+		apply = function(g, obj)
+			if obj:IsA("BillboardGui") then
+				set(g, obj, "Enabled", false)
+			elseif obj:IsA("Humanoid") and not isMine(obj) then
+				set(g, obj, "DisplayDistanceType", Enum.HumanoidDisplayDistanceType.None)
+			end
+		end,
+	},
+	{
+		name = "Tắt đèn",
+		level = 1,
+		apply = function(g, obj)
+			if obj:IsA("Light") then
+				set(g, obj, "Enabled", false)
+			end
+		end,
+	},
+	{
+		name = "Tắt viền sáng",
+		level = 1,
+		ui = true,
+		apply = function(g, obj)
+			if obj:IsA("Highlight") then
+				set(g, obj, "Enabled", false)
+			end
+		end,
+	},
+	{
+		name = "Xóa vân PBR",
+		level = 1,
+		apply = function(g, obj)
+			if obj:IsA("SurfaceAppearance") and not inCharacter(obj) then
+				set(g, obj, "Parent", nil)
+			end
+		end,
+	},
+	{ -- MỚI
+		name = "Chặn hạt bắn theo đợt",
+		level = 1,
+		apply = function(g, obj)
+			-- Emit() vẫn bắn hạt dù Enabled = false, nên cho hạt sống 0 giây
+			if obj:IsA("ParticleEmitter") then
+				set(g, obj, "Lifetime", NumberRange.new(0))
+			end
+		end,
+	},
+	{ -- MỚI
+		name = "Ẩn phụ kiện của mình",
+		level = 1,
+		apply = function(g, obj)
+			if obj:IsA("BasePart") and obj.Parent and obj.Parent:IsA("Accessory") and isMine(obj) then
+				set(g, obj, "Transparency", 1)
+			end
+		end,
+	},
+
+	-- ===== NHÓM MẠNH =====
+	{
+		name = "Ẩn người chơi khác",
+		level = 3,
+		super = true,
+		apply = function(g, obj)
+			if not isOtherPlayer(obj) then return end
+			if obj:IsA("BasePart") then
+				hide(g, obj)
+			elseif obj:IsA("Decal") then
+				set(g, obj, "LocalTransparencyModifier", 1)
+			elseif obj:IsA("Humanoid") then
+				set(g, obj, "DisplayDistanceType", Enum.HumanoidDisplayDistanceType.None)
+			elseif obj:IsA("BillboardGui") or obj:IsA("ParticleEmitter") or obj:IsA("Trail")
+				or obj:IsA("Beam") or obj:IsA("Highlight") then
+				set(g, obj, "Enabled", false)
+			end
+		end,
+	},
+	farParts,
+	farGroup("Ẩn người & NPC ở xa", 2, function(obj)
+		return inCharacter(obj) and not isMine(obj)
+	end),
+	{
+		name = "Bỏ quần áo người khác",
+		level = 2,
+		apply = function(g, obj)
+			if isMine(obj) then return end
+			if obj:IsA("Shirt") then
+				set(g, obj, "ShirtTemplate", "")
+			elseif obj:IsA("Pants") then
+				set(g, obj, "PantsTemplate", "")
+			elseif obj:IsA("ShirtGraphic") then
+				set(g, obj, "Graphic", "")
+			elseif obj:IsA("WrapLayer") then -- quần áo 3D, khá nặng
+				local part = obj.Parent
+				if part and part:IsA("BasePart") then hide(g, part) end
+				set(g, obj, "Enabled", false)
+			end
+		end,
+	},
+	{
+		name = "Ẩn chi tiết nhỏ",
+		level = 2,
+		apply = function(g, obj)
+			if obj:IsA("BasePart") and not obj:IsA("Terrain") and obj.Size.Magnitude < CHI_TIET_NHO
+				and obj.Parent and not obj.Parent:IsA("Accessory") and not inCharacter(obj) then
+				set(g, obj, "Transparency", 1)
+			end
+		end,
+	},
+	{
+		name = "Tắt bảng & video",
+		level = 2,
+		ui = true,
+		apply = function(g, obj)
+			if obj:IsA("SurfaceGui") then
+				set(g, obj, "Enabled", false)
+			elseif obj:IsA("VideoFrame") then
+				set(g, obj, "Playing", false)
+			end
+		end,
+	},
+	{ -- MỚI
+		name = "Đơn giản người & NPC",
+		level = 2,
+		apply = function(g, obj)
+			if isMine(obj) or not inCharacter(obj) then return end
+			if obj:IsA("BasePart") then
+				set(g, obj, "CustomPhysicalProperties", obj.CurrentPhysicalProperties)
+				set(g, obj, "Material", Enum.Material.SmoothPlastic)
+				if obj:IsA("MeshPart") then set(g, obj, "TextureID", "") end
+			elseif obj:IsA("SpecialMesh") then
+				set(g, obj, "TextureId", "")
+			elseif obj:IsA("SurfaceAppearance") then
+				set(g, obj, "Parent", nil)
+			end
+		end,
+	},
+	{ -- MỚI
+		name = "Ẩn lá, cỏ, hoa",
+		level = 2,
+		apply = function(g, obj)
+			if obj:IsA("BasePart") and not obj:IsA("Terrain") and not obj.CanCollide
+				and not inCharacter(obj) and nameHas(obj, TEN_CAY_CO) then
+				hide(g, obj)
+			end
+		end,
+	},
+	{
+		name = "Tắt khung 3D trong UI",
+		level = 3,
+		ui = true,
+		apply = function(g, obj)
+			if obj:IsA("ViewportFrame") then
+				set(g, obj, "Visible", false)
+			end
+		end,
+	},
+
+	-- ===== CHỈ BẬT BẰNG TAY =====
+	{
+		name = "Ẩn NPC",
+		level = 3,
+		apply = function(g, obj)
+			if obj:IsA("BasePart") then
+				local model = characterOf(obj)
+				if model and not Players:GetPlayerFromCharacter(model) then
+					hide(g, obj)
+				end
+			end
+		end,
+	},
+	{
+		name = "Đứng hình người/NPC khác",
+		level = 3,
+		super = true,
+		toggled = function(on)
+			if not on then
+				for track, speed in speeds do
+					pcall(track.AdjustSpeed, track, speed)
+				end
+				table.clear(speeds)
+			end
+		end,
+		apply = function(g, obj)
+			if obj:IsA("Animator") and not isMine(obj) then
+				g.seen[obj] = true
+			end
+		end,
+		loop = function(g, token)
+			while g.token == token do
+				for animator in g.seen do
+					if not animator:IsDescendantOf(workspace) then
+						g.seen[animator] = nil
+					elseif not isMine(animator) then
+						for _, track in animator:GetPlayingAnimationTracks() do
+							if track.Speed ~= 0 then
+								speeds[track] = track.Speed
+								track:AdjustSpeed(0)
+							end
+						end
+					end
+				end
+				for track in speeds do
+					if not track.IsPlaying then speeds[track] = nil end
+				end
+				task.wait(0.5)
+			end
+		end,
+	},
+	{
+		name = "Ẩn kính & vật trong mờ",
+		level = 3,
+		super = true,
+		apply = function(g, obj)
+			if obj:IsA("BasePart") and not obj:IsA("Terrain") and not inCharacter(obj)
+				and obj.Transparency > 0.05 and obj.Transparency < 1 then
+				hide(g, obj)
+			end
+		end,
+	},
+	{
+		name = "Ẩn đồ đi xuyên được",
+		level = 3,
+		apply = function(g, obj)
+			if obj:IsA("BasePart") and not obj:IsA("Terrain") and not inCharacter(obj)
+				and not obj.CanCollide then
+				hide(g, obj)
+			end
+		end,
+	},
+	{
+		name = "Thu hẹp góc nhìn",
+		level = 3,
+		super = true,
+		toggled = function(on)
+			local camera = workspace.CurrentCamera
+			if on then
+				oldFov = camera.FieldOfView
+				camera.FieldOfView = FOV_HEP
+			else
+				camera.FieldOfView = oldFov or 70
+			end
+		end,
+	},
+	{ -- MỚI
+		name = "Ẩn hiệu ứng chiêu",
+		level = 3,
+		super = true,
+		apply = function(g, obj)
+			if inCharacter(obj) or not nameHas(obj, TEN_THU_MUC_FX, true) then return end
+			if obj:IsA("BasePart") and not obj:IsA("Terrain") then
+				hide(g, obj)
+			elseif obj:IsA("Decal") then
+				set(g, obj, "LocalTransparencyModifier", 1)
+			elseif obj:IsA("ParticleEmitter") or obj:IsA("Trail") or obj:IsA("Beam") then
+				set(g, obj, "Enabled", false)
+			end
+		end,
+	},
+	rangeGroup,
+	autoGroup,
+
+	-- ===== TIỆN ÍCH =====
+	{
+		name = "Sáng bản đồ",
+		level = 4,
+		apply = function(g, obj)
+			if obj == Lighting then
+				set(g, obj, "Ambient", Color3.fromRGB(170, 170, 170))
+				set(g, obj, "OutdoorAmbient", Color3.fromRGB(170, 170, 170))
+				set(g, obj, "Brightness", 2)
+				set(g, obj, "ExposureCompensation", 0.2)
+			end
+		end,
+	},
+	{
+		name = "Bỏ sương mù",
+		level = 4,
+		apply = function(g, obj)
+			if obj == Lighting then
+				set(g, obj, "FogStart", 100000)
+				set(g, obj, "FogEnd", 100000)
+			elseif obj:IsA("Atmosphere") then
+				set(g, obj, "Density", 0)
+			end
+		end,
+	},
+	{
+		name = "Tắt âm thanh",
+		level = 4,
+		ui = true,
+		apply = function(g, obj)
+			if obj:IsA("Sound") or obj:IsA("AudioPlayer") then
+				set(g, obj, "Volume", 0)
+			end
+		end,
+	},
+	{
+		name = "Thanh thông số",
+		level = 4,
+		toggled = function(on)
+			hud.Visible = on
+		end,
+	},
+	{
+		name = "Tâm ngắm",
+		level = 4,
+		toggled = function(on)
+			crossGui.Enabled = on
+		end,
+	},
+	afkGroup,
+	superGroup,
+}
+
+-- Quên các vật đã bị xóa khỏi game để không tốn thêm RAM
+task.spawn(function()
+	while true do
+		task.wait(30)
+		local objects = {}
+		for obj in originals do
+			table.insert(objects, obj)
+		end
+		for i, obj in objects do
+			local props = originals[obj]
+			if props then
+				local parent = obj.Parent
+				if props.Parent then parent = props.Parent.old end -- do mình gỡ ra
+				local alive = parent ~= nil and (parent == game or parent:IsDescendantOf(game))
+				if not alive then
+					originals[obj] = nil
+					for _, g in GROUPS do
+						g.saved[obj] = nil
+					end
+				end
+			end
+			if i % BATCH == 0 then task.wait() end
+		end
+	end
+end)
+
+-- ===== GIAO DIỆN =====
+local NEN = Color3.fromRGB(17, 18, 27)
+local THE = Color3.fromRGB(31, 33, 48)
+local THE_BAT = Color3.fromRGB(42, 45, 66) -- thẻ đang bật
+local THE2 = Color3.fromRGB(64, 67, 92)
+local CHU = Color3.fromRGB(242, 243, 250)
+local CHU_MO = Color3.fromRGB(154, 158, 188)
+local MAU_XANH = Color3.fromRGB(64, 210, 140)
+local MAU_VANG = Color3.fromRGB(255, 205, 70)
+local MAU_DO = Color3.fromRGB(255, 90, 90)
+local XANH_CB = Color3.fromRGB(30, 140, 96) -- màu nút Cơ bản
+local CAM = Color3.fromRGB(214, 98, 40) -- màu nút ULTRA
+local DO_SUPER = Color3.fromRGB(196, 40, 82) -- màu nút SUPER ULTRA
+local TWEEN = TweenInfo.new(0.15)
+local P = UDim2.fromOffset
+
+-- màu giao diện đổi được trong Cài đặt
+local themeHooks = {}
+local function themed(fn)
+	table.insert(themeHooks, fn)
+	fn()
+end
+
+local function setAccent(color)
+	ACCENT = color
+	for _, fn in themeHooks do
+		fn()
+	end
+end
+
+local function new(class, props)
+	local obj = Instance.new(class)
+	for key, value in props do
+		if key ~= "Parent" then obj[key] = value end
+	end
+	obj.Parent = props.Parent
+	return obj
+end
+
+local function corner(obj, radius)
+	return new("UICorner", { CornerRadius = radius or UDim.new(0, 10), Parent = obj })
+end
+
+local function round(obj)
+	return corner(obj, UDim.new(1, 0))
+end
+
+local function makeStroke(parent, color, thickness, transparency)
+	return new("UIStroke", {
+		ApplyStrokeMode = Enum.ApplyStrokeMode.Border,
+		Color = color,
+		Thickness = thickness,
+		Transparency = transparency,
+		Parent = parent,
+	})
+end
+
+local function frame(parent, position, size, color)
+	local f = new("Frame", { Position = position, Size = size, BorderSizePixel = 0, Parent = parent })
+	if color then
+		f.BackgroundColor3 = color
+		corner(f)
+	else
+		f.BackgroundTransparency = 1
+	end
+	return f
+end
+
+local function text(parent, value, textSize, color, position, size, font, align)
+	return new("TextLabel", {
+		BackgroundTransparency = 1,
+		Position = position,
+		Size = size,
+		Font = font or Enum.Font.Gotham,
+		TextSize = textSize,
+		TextColor3 = color,
+		TextWrapped = true,
+		TextXAlignment = align or Enum.TextXAlignment.Left,
+		Text = value,
+		Parent = parent,
+	})
+end
+
+local function button(parent, value, position, size, color)
+	local b = new("TextButton", {
+		Position = position,
+		Size = size,
+		BackgroundColor3 = color or THE,
+		BorderSizePixel = 0,
+		Font = Enum.Font.GothamBold,
+		TextSize = 13,
+		TextColor3 = CHU,
+		Text = value,
+		Parent = parent,
+	})
+	corner(b)
+	return b
+end
+
+local function makeGui(name, order, fullScreen)
+	local g = new("ScreenGui", {
+		Name = name,
+		ResetOnSpawn = false,
+		DisplayOrder = order,
+		ZIndexBehavior = Enum.ZIndexBehavior.Sibling,
+		Parent = playerGui,
+	})
+	if fullScreen then -- phủ cả màn hình, kể cả phần tai thỏ và thanh trên
+		pcall(function() g.IgnoreGuiInset = true end)
+		pcall(function() g.ScreenInsets = Enum.ScreenInsets.None end)
+	end
+	return g
+end
+
+local gui = makeGui("FpsMenu", 50)
+
+-- ===== THÔNG BÁO NHỎ =====
+local toastFrame = frame(gui, UDim2.new(0.5, 0, 1, -80), P(320, 36), NEN)
+toastFrame.AnchorPoint = Vector2.new(0.5, 1)
+toastFrame.Visible = false
+toastFrame.ZIndex = 5
+local toastStroke = makeStroke(toastFrame, ACCENT, 1.5, 0)
+themed(function() toastStroke.Color = ACCENT end)
+local toastText = text(toastFrame, "", 13, CHU, P(10, 0), UDim2.new(1, -20, 1, 0),
+	Enum.Font.GothamBold, Enum.TextXAlignment.Center)
+
+local toastToken = 0
+local function toast(message)
+	toastToken += 1
+	local mine = toastToken
+	toastText.Text = message
+	toastFrame.Visible = true
+	task.delay(3, function()
+		if toastToken == mine then toastFrame.Visible = false end
+	end)
+end
+
+-- ===== THANH THÔNG SỐ, TÂM NGẮM, MÀN TREO MÁY =====
+hud = frame(gui, UDim2.new(0.5, 0, 0, 4), P(310, 24), NEN)
+hud.AnchorPoint = Vector2.new(0.5, 0)
+hud.BackgroundTransparency = 0.25
+hud.Visible = false
+local hudText = text(hud, "", 12, CHU, P(0, 0), UDim2.fromScale(1, 1),
+	Enum.Font.GothamBold, Enum.TextXAlignment.Center)
+
+crossGui = makeGui("FpsMenuTam", 40, true)
+crossGui.Enabled = false
+for _, v in { { -1, -11, 2, 7 }, { -1, 4, 2, 7 }, { -11, -1, 7, 2 }, { 4, -1, 7, 2 } } do
+	local line = frame(crossGui, UDim2.new(0.5, v[1], 0.5, v[2]), P(v[3], v[4]))
+	line.BackgroundTransparency = 0
+	line.BackgroundColor3 = Color3.fromRGB(255, 255, 255)
+	makeStroke(line, Color3.fromRGB(0, 0, 0), 1, 0.4)
+end
+
+afkGui = makeGui("FpsMenuAfk", 100, true)
+afkGui.Enabled = false
+local afkScreen = new("TextButton", {
+	Size = UDim2.fromScale(1, 1),
+	BackgroundColor3 = Color3.fromRGB(0, 0, 0),
+	BorderSizePixel = 0,
+	AutoButtonColor = false,
+	Text = "",
+	Parent = afkGui,
+})
+local function afkLine(value, textSize, color, y, font)
+	return text(afkScreen, value, textSize, color, UDim2.new(0, 0, 0.5, y),
+		UDim2.new(1, 0, 0, textSize + 8), font, Enum.TextXAlignment.Center)
+end
+afkLine("Đang treo máy", 16, CHU_MO, -70)
+local afkClock = afkLine("00:00:00", 44, CHU, -40, Enum.Font.GothamBlack)
+local afkFps = afkLine("", 14, CHU_MO, 20)
+afkLine("Bấm nút ở góc trái để quay lại", 13, CHU_MO, 56)
+
+-- ===== BONG BÓNG FPS (thu gọn) =====
+local holder = frame(gui, UDim2.new(0, 12, 0.2, 0), P(60, 60))
+
+local fpsButton = new("TextButton", {
+	Size = UDim2.fromScale(1, 1),
+	BackgroundColor3 = NEN,
+	BorderSizePixel = 0,
+	Font = Enum.Font.GothamBlack,
+	TextSize = 17,
+	TextColor3 = CHU,
+	Text = "...",
+	Parent = holder,
+})
+round(fpsButton)
+local stroke = makeStroke(fpsButton, CHU, 2, 0)
+local halo = frame(fpsButton, P(0, 0), UDim2.fromScale(1, 1))
+round(halo)
+local glow = makeStroke(halo, CHU, 6, 0.7)
+
+-- ===== BẢNG CHÍNH =====
+local panel = frame(holder, P(0, 0), P(PANEL_W, PANEL_H), NEN)
+panel.Active = true
+panel.Visible = false
+local panelStroke = makeStroke(panel, ACCENT, 1.5, 0.3)
+themed(function() panelStroke.Color = ACCENT end)
+local panelScale = new("UIScale", { Parent = panel })
+
+-- thanh trên: giữ để kéo
+local header = new("TextButton", {
+	Size = UDim2.new(1, -190, 0, 48),
+	BackgroundTransparency = 1,
+	Text = "",
+	AutoButtonColor = false,
+	Parent = panel,
+})
+local logo = button(header, "⚡", P(10, 9), P(30, 30), ACCENT) -- bấm để tắt menu
+logo.TextSize = 17
+themed(function() logo.BackgroundColor3 = ACCENT end)
+text(header, "FPS Menu", 16, CHU, P(50, 7), P(150, 20), Enum.Font.GothamBlack)
+text(header, "Giữ đây để kéo", 11, CHU_MO, P(50, 27), P(150, 14))
+
+local statusPill = frame(panel, UDim2.new(1, -180, 0, 11), P(130, 26), THE)
+local statusText = text(statusPill, "-- FPS · -- ms", 11, CHU, P(0, 0), UDim2.fromScale(1, 1),
+	Enum.Font.GothamBold, Enum.TextXAlignment.Center)
+local closeButton = button(panel, "✕", UDim2.new(1, -42, 0, 9), P(32, 30))
+frame(panel, P(10, 48), UDim2.new(1, -20, 0, 1), THE).BackgroundTransparency = 0
+
+-- cột trái
+local TABS = {
+	{ icon = "🏠", name = "Tổng quan" },
+	{ icon = "⚡", name = "Cơ bản", level = 1 },
+	{ icon = "🚀", name = "Mạnh", level = 2 },
+	{ icon = "✋", name = "Bật tay", level = 3 },
+	{ icon = "🧰", name = "Tiện ích", level = 4 },
+	{ icon = "⚙️", name = "Cài đặt" },
+}
+local currentTab = 1
+local navs = {}
+for i, tab in TABS do
+	local nav = button(panel, tab.icon .. " " .. tab.name, P(8, 56 + (i - 1) * 37), P(112, 33))
+	nav.TextSize = 12
+	nav.TextXAlignment = Enum.TextXAlignment.Left
+	new("UIPadding", { PaddingLeft = UDim.new(0, 8), Parent = nav })
+	-- số chức năng đang bật trong trang
+	local badge = text(nav, "", 10, CHU, UDim2.new(1, -24, 0.5, -8), P(18, 16),
+		Enum.Font.GothamBold, Enum.TextXAlignment.Center)
+	badge.BackgroundColor3 = THE2
+	badge.BackgroundTransparency = 0
+	badge.Visible = false
+	round(badge)
+	navs[i] = { button = nav, badge = badge }
+end
+
+local offButton = button(panel, "Tắt hết", UDim2.new(0, 8, 1, -40), P(112, 32),
+	Color3.fromRGB(108, 40, 60))
+
+-- khung nội dung
+local function makePage()
+	return frame(panel, P(128, 56), UDim2.new(1, -136, 1, -64))
+end
+
+-- ===== TRANG TỔNG QUAN =====
+local homePage = makePage()
+
+local fpsCard = frame(homePage, P(0, 0), P(116, 64), THE)
+local bigFps = text(fpsCard, "--", 32, CHU, P(10, 4), P(100, 38), Enum.Font.GothamBlack)
+text(fpsCard, "FPS hiện tại", 11, CHU_MO, P(10, 43), P(100, 14))
+
+local function makeStat(x, caption)
+	local card = frame(homePage, P(x, 0), P(90, 64), THE)
+	text(card, caption, 11, CHU_MO, P(8, 10), P(80, 14))
+	return text(card, "--", 14, CHU, P(8, 32), P(80, 20), Enum.Font.GothamBold)
+end
+local pingText = makeStat(122, "Ping mạng")
+local ramText = makeStat(218, "Bộ nhớ")
+local lowText = makeStat(314, "Thấp nhất")
+
+local SO_COT = 40 -- mỗi cột là 0.5 giây
+local graph = frame(homePage, P(0, 70), UDim2.new(1, 0, 0, 62), THE)
+text(graph, "FPS trong 20 giây qua", 10, CHU_MO, P(8, 4), P(200, 12))
+local bars, history = {}, {}
+for i = 1, SO_COT do
+	local bar = frame(graph, UDim2.new((i - 1) / SO_COT, 1, 1, -4), UDim2.new(1 / SO_COT, -2, 0, 2))
+	bar.AnchorPoint = Vector2.new(0, 1)
+	bar.BackgroundTransparency = 0
+	bar.BackgroundColor3 = THE2
+	bars[i] = bar
+	history[i] = 0
+end
+
+text(homePage, "Chế độ giảm lag", 12, CHU, P(2, 138), P(160, 16), Enum.Font.GothamBold)
+text(homePage, "bấm lại để tắt", 10, CHU_MO, UDim2.new(1, -122, 0, 138), P(120, 16),
+	nil, Enum.TextXAlignment.Right)
+
+-- 3 thẻ chế độ tách riêng, mỗi thẻ một màu, chỉ thẻ được chọn mới sáng
+local function makeMode(index, title, desc, color)
+	local card = button(homePage, "", P((index - 1) * 137, 158), P(130, 80))
+	local border = makeStroke(card, color, 1.5, 0)
+	text(card, title, 12, CHU, P(8, 8), P(118, 18), Enum.Font.GothamBold)
+	local sub = text(card, desc, 10, CHU_MO, P(8, 28), P(118, 14))
+	local state = text(card, "TẮT", 10, CHU_MO, P(8, 52), P(114, 20),
+		Enum.Font.GothamBold, Enum.TextXAlignment.Center)
+	state.BackgroundColor3 = NEN
+	state.BackgroundTransparency = 0.35
+	round(state)
+	local function paintCard(on)
+		card.BackgroundColor3 = on and color or THE
+		border.Transparency = on and 1 or 0
+		sub.TextColor3 = on and CHU or CHU_MO
+		state.Text = on and "✓ ĐANG BẬT" or "TẮT"
+		state.TextColor3 = on and CHU or CHU_MO
+	end
+	paintCard(false)
+	return card, paintCard
+end
+local basicButton, paintBasic = makeMode(1, "⚡ Cơ bản", "Nhẹ, vẫn đẹp", XANH_CB)
+local ultraButton, paintUltra = makeMode(2, "🚀 ULTRA", "Giảm mạnh", CAM)
+local superButton, paintSuper = makeMode(3, "🔥 SUPER ULTRA", "Tối đa FPS", DO_SUPER)
+
+text(homePage, "Mở 120 FPS: chỉnh trong Cài đặt của Roblox", 11, MAU_VANG, P(0, 242),
+	UDim2.new(1, 0, 0, 14), nil, Enum.TextXAlignment.Center)
+
+-- ===== TRANG DANH SÁCH (có ô tìm kiếm) =====
+local listPage = makePage()
+listPage.Visible = false
+
+local searchBox = new("TextBox", {
+	Size = UDim2.new(1, 0, 0, 30),
+	BackgroundColor3 = THE,
+	BorderSizePixel = 0,
+	Font = Enum.Font.Gotham,
+	TextSize = 12,
+	TextColor3 = CHU,
+	PlaceholderText = "🔍 Tìm chức năng (gõ không dấu cũng được)",
+	PlaceholderColor3 = CHU_MO,
+	ClearTextOnFocus = false,
+	TextXAlignment = Enum.TextXAlignment.Left,
+	Text = "",
+	Parent = listPage,
+})
+corner(searchBox)
+new("UIPadding", { PaddingLeft = UDim.new(0, 10), Parent = searchBox })
+
+local function makeScroll(parent, position, size)
+	return new("ScrollingFrame", {
+		Position = position,
+		Size = size,
+		BackgroundTransparency = 1,
+		BorderSizePixel = 0,
+		ScrollBarThickness = 4,
+		ScrollingDirection = Enum.ScrollingDirection.Y,
+		CanvasSize = UDim2.new(),
+		Parent = parent,
+	})
+end
+
+local list = makeScroll(listPage, P(0, 36), UDim2.new(1, 0, 1, -36))
+list.AutomaticCanvasSize = Enum.AutomaticSize.Y
+new("UIListLayout", { Padding = UDim.new(0, 5), SortOrder = Enum.SortOrder.LayoutOrder, Parent = list })
+new("UIPadding", { PaddingRight = UDim.new(0, 8), Parent = list })
+
+local emptyText = text(listPage, "Không tìm thấy chức năng nào", 12, CHU_MO, P(0, 60),
+	UDim2.new(1, 0, 0, 20), nil, Enum.TextXAlignment.Center)
+emptyText.Visible = false
+
+-- ===== TRANG CÀI ĐẶT =====
+local settingPage = makePage()
+settingPage.Visible = false
+local settings = makeScroll(settingPage, P(0, 0), UDim2.fromScale(1, 1))
+settings.CanvasSize = P(0, 252)
+
+local function heading(value, y, x, width)
+	text(settings, value, 12, CHU, P(x or 2, y), P(width or 380, 16), Enum.Font.GothamBold)
+end
+
+-- một hàng nút chọn, nút đang chọn tô màu giao diện
+local function chips(y, width, options, isSelected, onPick, x)
+	local items = {}
+	local function paintChips()
+		for _, item in items do
+			item.button.BackgroundColor3 = isSelected(item.value) and ACCENT or THE
+		end
+	end
+	for i, option in options do
+		local b = button(settings, option[1], P((x or 0) + (i - 1) * (width + 6), y), P(width, 30))
+		table.insert(items, { button = b, value = option[2] })
+		b.Activated:Connect(function()
+			onPick(option[2])
+			paintChips()
+		end)
+	end
+	themed(paintChips)
+	return paintChips
+end
+
+heading("Tầm nhìn (vật xa hơn mức này sẽ ẩn)", 0)
+local distanceOptions = {}
+for i, muc in TAM_NHIN do
+	distanceOptions[i] = { tostring(muc), muc }
+end
+paintRange = chips(18, 72, distanceOptions, function(v) return v == khoangCach end, setDistance)
+
+heading("Màu giao diện", 56)
+local MAU_CHU_DE = {
+	ACCENT,
+	Color3.fromRGB(36, 132, 245),
+	Color3.fromRGB(16, 158, 142),
+	Color3.fromRGB(222, 64, 138),
+	Color3.fromRGB(224, 122, 36),
+}
+for i, color in MAU_CHU_DE do
+	local dot = button(settings, "", P(3 + (i - 1) * 42, 75), P(28, 28), color)
+	dot:FindFirstChildOfClass("UICorner").CornerRadius = UDim.new(1, 0)
+	local ring = makeStroke(dot, CHU, 2, 1)
+	themed(function() ring.Transparency = ACCENT == color and 0 or 1 end)
+	dot.Activated:Connect(function()
+		setAccent(color)
+	end)
+end
+
+local coMenu = 1 -- cỡ menu đang chọn
+local keepOnScreen -- khai báo trước, viết ở phần kéo thả
+heading("Cỡ menu", 110)
+chips(128, 90, { { "Nhỏ", 0.85 }, { "Vừa", 1 }, { "Lớn", 1.15 } },
+	function(v) return v == coMenu end,
+	function(v)
+		coMenu = v
+		keepOnScreen()
+	end)
+
+local cauVong = true
+heading("Cầu vồng khi FPS cao", 166, 2, 180)
+chips(184, 84, { { "Bật", true }, { "Tắt", false } },
+	function(v) return v == cauVong end,
+	function(v) cauVong = v end)
+
+local nenMo = 0
+heading("Nền menu", 166, 202, 180)
+chips(184, 90, { { "Đặc", 0 }, { "Hơi trong", 0.18 } },
+	function(v) return v == nenMo end,
+	function(v)
+		nenMo = v
+		panel.BackgroundTransparency = v
+	end, 200)
+
+text(settings, "Máy tính: bấm Ctrl phải để ẩn/hiện menu. Thoát game thì cài đặt về mặc định.",
+	11, CHU_MO, P(2, 222), P(384, 30))
+
+-- ===== KÉO THẢ, MỞ / ĐÓNG =====
+local dragInput, dragStart, startPos
+local moved = false
+local bubblePos = holder.Position
+
+local function moveTo(x, y)
+	local screen = gui.AbsoluteSize
+	local w, h = 60, 60
+	if panel.Visible then
+		w, h = PANEL_W * panelScale.Scale, PANEL_H * panelScale.Scale
+	end
+	holder.Position = P(
+		math.clamp(x, 0, math.max(0, screen.X - w)),
+		math.clamp(y, 0, math.max(0, screen.Y - h))
+	)
+end
+
+-- thu nhỏ bảng nếu màn hình bé, và không cho lọt ra ngoài
+function keepOnScreen()
+	local screen = gui.AbsoluteSize
+	local fit = math.min((screen.X - 16) / PANEL_W, (screen.Y - 16) / PANEL_H)
+	panelScale.Scale = math.max(0.5, math.min(fit, coMenu))
+	local pos = holder.AbsolutePosition - gui.AbsolutePosition
+	moveTo(pos.X, pos.Y)
+end
+
+local function setOpen(open)
+	if open == panel.Visible then return end
+	if open then bubblePos = holder.Position end
+	panel.Visible = open
+	fpsButton.Visible = not open
+	if open then
+		keepOnScreen()
+	else
+		holder.Position = bubblePos
+	end
+end
+
+local function startDrag(input)
+	if dragInput then return end
+	if input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch then
+		dragInput = input
+		dragStart = input.Position
+		startPos = holder.AbsolutePosition - gui.AbsolutePosition
+		moved = false
+	end
+end
+
+fpsButton.InputBegan:Connect(startDrag)
+header.InputBegan:Connect(startDrag)
+
+UserInputService.InputChanged:Connect(function(input)
+	if not dragInput then return end
+	local isMouse = dragInput.UserInputType == Enum.UserInputType.MouseButton1
+		and input.UserInputType == Enum.UserInputType.MouseMovement
+	if input ~= dragInput and not isMouse then return end
+	local delta = input.Position - dragStart
+	if delta.Magnitude > 8 then moved = true end
+	if moved then
+		moveTo(startPos.X + delta.X, startPos.Y + delta.Y)
+	end
+end)
+
+UserInputService.InputEnded:Connect(function(input)
+	if input == dragInput or input.UserInputType == Enum.UserInputType.MouseButton1 then
+		dragInput = nil
+	end
+end)
+
+UserInputService.InputBegan:Connect(function(input, processed)
+	if not processed and input.KeyCode == PHIM_MENU then
+		setOpen(not panel.Visible)
+	end
+end)
+
+fpsButton.Activated:Connect(function()
+	if not moved then setOpen(true) end -- vừa kéo xong thì không mở
+end)
+closeButton.Activated:Connect(function()
+	setOpen(false)
+end)
+logo.InputBegan:Connect(startDrag) -- vẫn kéo menu được từ tia sét
+logo.Activated:Connect(function()
+	if not moved then setOpen(false) end -- vừa kéo xong thì không đóng
+end)
+gui:GetPropertyChangedSignal("AbsoluteSize"):Connect(function()
+	keepOnScreen()
+end)
+
+-- ===== TÌM KIẾM VÀ CHUYỂN TRANG =====
+local MO_TA = {
+	["Tắt hiệu ứng"] = "Khói, lửa, hạt, tia sáng",
+	["Giảm ánh sáng"] = "Bỏ bóng đổ, mây, hậu kỳ",
+	["Đồ họa đơn giản"] = "Nhựa trơn, bỏ hình dán",
+	["Bỏ bầu trời tùy chỉnh"] = "Dùng bầu trời mặc định",
+	["Ẩn phụ kiện người khác"] = "Tóc, mũ, cánh...",
+	["Ẩn chữ nổi & tên"] = "Bảng tên trên đầu",
+	["Tắt đèn"] = "Các đèn trong map",
+	["Tắt viền sáng"] = "Viền quanh vật và người",
+	["Xóa vân PBR"] = "Vân chi tiết trên mesh",
+	["Chặn hạt bắn theo đợt"] = "Cả hiệu ứng dùng Emit()",
+	["Ẩn phụ kiện của mình"] = "Tóc, mũ, cánh của bạn",
+	["Ẩn vật ở xa"] = "Chỉnh tầm nhìn ở Cài đặt",
+	["Ẩn người & NPC ở xa"] = "Chỉnh tầm nhìn ở Cài đặt",
+	["Bỏ quần áo người khác"] = "Cả NPC và quần áo 3D",
+	["Ẩn chi tiết nhỏ"] = "Vật bé dưới 3 stud",
+	["Tắt bảng & video"] = "Biển quảng cáo, màn hình",
+	["Đơn giản người & NPC"] = "Vẫn thấy, chỉ bỏ vân",
+	["Ẩn lá, cỏ, hoa"] = "Đồ trang trí đi xuyên được",
+	["Ẩn người chơi khác"] = "Tàng hình, vẫn va chạm được",
+	["Tắt khung 3D trong UI"] = "Có thể mất hình đồ trong túi",
+	["Ẩn NPC"] = "Tàng hình mọi NPC",
+	["Đứng hình người/NPC khác"] = "Dừng hoạt ảnh",
+	["Ẩn kính & vật trong mờ"] = "Coi chừng đụng tường kính",
+	["Ẩn đồ đi xuyên được"] = "Có thể mất vật phẩm",
+	["Thu hẹp góc nhìn"] = "Thấy ít hơn, vẽ ít hơn",
+	["Ẩn hiệu ứng chiêu"] = "Thư mục Effects, FX, VFX",
+	["Tầm nhìn tự động"] = "FPS thấp thì nhìn gần lại",
+	["Tự bật khi FPS thấp"] = "Dưới 30 FPS thì bật Cơ bản",
+	["Sáng bản đồ"] = "Nhìn rõ chỗ tối, ban đêm",
+	["Bỏ sương mù"] = "Nhìn xa không bị mờ",
+	["Tắt âm thanh"] = "Nhạc và tiếng động trong game",
+	["Thanh thông số"] = "FPS, ping, giờ chơi ở mép trên",
+	["Tâm ngắm"] = "Dấu + giữa màn hình",
+	["Treo máy (AFK)"] = "Màn đen, khỏi vẽ map, đỡ nóng máy",
+}
+
+-- bỏ dấu tiếng Việt để tìm "tat den" cũng ra "Tắt đèn"
+local BO_DAU = {}
+for base, chars in {
+	a = "àáạảãâầấậẩẫăằắặẳẵÀÁẠẢÃÂẦẤẬẨẪĂẰẮẶẲẴ",
+	e = "èéẹẻẽêềếệểễÈÉẸẺẼÊỀẾỆỂỄ",
+	i = "ìíịỉĩÌÍỊỈĨ",
+	o = "òóọỏõôồốộổỗơờớợởỡÒÓỌỎÕÔỒỐỘỔỖƠỜỚỢỞỠ",
+	u = "ùúụủũưừứựửữÙÚỤỦŨƯỪỨỰỬỮ",
+	y = "ỳýỵỷỹỲÝỴỶỸ",
+	d = "đĐ",
+} do
+	for ch in string.gmatch(chars, utf8.charpattern) do
+		BO_DAU[ch] = base
+	end
+end
+
+local function khongDau(value)
+	local plain = string.lower((string.gsub(value, utf8.charpattern, BO_DAU)))
+	return (string.match(plain, "^%s*(.-)%s*$"))
+end
+
+local function refreshList()
+	local query = khongDau(searchBox.Text)
+	local searching = query ~= ""
+	local found = 0
+	for _, g in GROUPS do
+		if g.row then
+			local visible
+			if searching then
+				visible = string.find(g.key, query, 1, true) ~= nil
+			else
+				visible = g.level == TABS[currentTab].level
+			end
+			g.row.Visible = visible
+			local where = searching and TABS[g.level + 1].name .. " · " or ""
+			g.descLabel.Text = where .. (MO_TA[g.name] or "")
+			if visible then found += 1 end
+		end
+	end
+	emptyText.Visible = found == 0
+end
+
+local function refreshTabs()
+	for i, nav in navs do
+		local count = 0
+		for _, g in GROUPS do
+			if g.on and not g.master and g.level == TABS[i].level then count += 1 end
+		end
+		local active = i == currentTab
+		nav.button.BackgroundColor3 = active and ACCENT or THE
+		nav.badge.Text = tostring(count)
+		nav.badge.Visible = count > 0
+		nav.badge.BackgroundColor3 = active and NEN or ACCENT
+	end
+end
+
+local function selectTab(index)
+	currentTab = index
+	homePage.Visible = index == 1
+	listPage.Visible = TABS[index].level ~= nil
+	settingPage.Visible = index == #TABS
+	searchBox.Text = ""
+	list.CanvasPosition = Vector2.new()
+	refreshTabs()
+	refreshList()
+end
+
+for i, nav in navs do
+	nav.button.Activated:Connect(function()
+		selectTab(i)
+	end)
+end
+searchBox:GetPropertyChangedSignal("Text"):Connect(refreshList)
+
+-- ===== BẬT / TẮT CHỨC NĂNG =====
+local mode = nil -- nút lớn đang chọn: nil, "ultra" hoặc "super"
+local busy = 0 -- số lượt quét map đang chạy
+
+-- true khi mọi chức năng cơ bản đang bật
+local function basicOn()
+	for _, g in GROUPS do
+		if g.level == 1 and not g.on then return false end
+	end
+	return true
+end
+
+local function refreshModes()
+	paintBasic(basicOn() and not GROUPS[1].on) -- GROUPS[1] là ULTRA
+	paintUltra(mode == "ultra")
+	paintSuper(mode == "super")
+end
+
+local function paint(g)
+	if not g.master then
+		g.row.BackgroundColor3 = g.on and THE_BAT or THE
+		g.switch.BackgroundColor3 = g.on and ACCENT or THE2
+		TweenService:Create(g.knob, TWEEN, { Position = P(g.on and 20 or 2, 2) }):Play()
+	end
+	refreshTabs()
+	refreshModes()
+end
+
+-- bật/tắt một hoặc nhiều chức năng, chỉ quét map MỘT lần để không bị khựng
+local function setGroups(targets, on)
+	local changed = {}
+	for _, g in targets do
+		if g.on ~= on then
+			g.on = on
+			g.token += 1
+			paint(g)
+			if g.loop then g.parts, g.seen = {}, {} end
+			if g.toggled then g.toggled(on) end
+			if g.apply then
+				table.insert(changed, { group = g, token = g.token })
+			end
+		end
+	end
+	if #changed == 0 then return end
+
+	busy += 1
+	task.spawn(function()
+		local count = 0
+		local function pause()
+			count += 1
+			if count % BATCH == 0 then task.wait() end
+		end
+
+		if on then
+			local objects = workspace:GetDescendants()
+			for _, root in { Lighting, SoundService } do
+				for _, v in root:GetDescendants() do
+					table.insert(objects, v)
+				end
+			end
+			table.insert(objects, Lighting)
+			local worldCount = #objects
+			for _, v in playerGui:GetDescendants() do
+				table.insert(objects, v)
+			end
+
+			for i, obj in objects do
+				for _, c in changed do
+					if c.group.token == c.token and (i <= worldCount or c.group.ui) then
+						pcall(c.group.apply, c.group, obj)
+					end
+				end
+				pause()
+			end
+			for _, c in changed do
+				if c.group.loop and c.group.token == c.token then
+					task.spawn(c.group.loop, c.group, c.token)
+				end
+			end
+		else
+			for _, c in changed do
+				local objects = {}
+				for obj in c.group.saved do
+					table.insert(objects, obj)
+				end
+				for _, obj in objects do
+					if c.group.token ~= c.token then break end
+					pcall(restore, c.group, obj)
+					pause()
+				end
+			end
+		end
+		busy -= 1
+	end)
+end
+
+local function pick(maxLevel)
+	local result = {}
+	for _, g in GROUPS do
+		if g.level <= maxLevel then table.insert(result, g) end
+	end
+	return result
+end
+
+-- phần chỉ SUPER ULTRA mới bật thêm (ngoài ULTRA)
+local function superExtras()
+	local result = {}
+	for _, g in GROUPS do
+		if g.super then table.insert(result, g) end
+	end
+	return result
+end
+
+-- ===== SO FPS TRƯỚC VÀ SAU =====
+local fps = 60
+local measureToken = 0
+
+local function recentFps()
+	local total, n = 0, 0
+	for i = SO_COT - 3, SO_COT do
+		if history[i] > 0 then
+			total += history[i]
+			n += 1
+		end
+	end
+	if n == 0 then return fps end
+	return math.floor(total / n + 0.5)
+end
+
+local function report(name, before)
+	measureToken += 1
+	local mine = measureToken
+	toast("Đang bật " .. name .. "...")
+	task.spawn(function()
+		repeat task.wait(0.5) until busy == 0 -- chờ quét map xong
+		task.wait(2.5)
+		if mine == measureToken then
+			toast(name .. ": " .. before .. " → " .. recentFps() .. " FPS")
+		end
+	end)
+end
+
+local function announceOff(message)
+	measureToken += 1
+	toast(message)
+end
+
+basicButton.Activated:Connect(function()
+	local before = recentFps()
+	if GROUPS[1].on then
+		-- đang ULTRA / SUPER: chuyển về cơ bản, tắt phần mạnh
+		local strong = {}
+		for _, g in GROUPS do
+			if g.level == 2 or (superGroup.on and g.super) then table.insert(strong, g) end
+		end
+		mode = nil
+		setGroups(strong, false)
+		setGroups(pick(1), true)
+		refreshModes()
+		report("Cơ bản", before)
+	elseif basicOn() then -- bấm lần nữa để tắt
+		setGroups(pick(1), false)
+		announceOff("Đã tắt Cơ bản")
+	else
+		setGroups(pick(1), true)
+		report("Cơ bản", before)
+	end
+end)
+
+ultraButton.Activated:Connect(function()
+	local before = recentFps()
+	if mode == "ultra" then
+		mode = nil
+		setGroups(pick(2), false)
+		announceOff("Đã tắt ULTRA")
+	else
+		if mode == "super" then
+			setGroups(superExtras(), false) -- tắt phần riêng của SUPER
+		end
+		mode = "ultra"
+		setGroups(pick(2), true)
+		report("ULTRA", before)
+	end
+	refreshModes()
+end)
+
+superButton.Activated:Connect(function()
+	local before = recentFps()
+	local targets = pick(2)
+	for _, extra in superExtras() do
+		table.insert(targets, extra)
+	end
+	if mode == "super" then
+		mode = nil
+		setGroups(targets, false)
+		announceOff("Đã tắt SUPER ULTRA")
+	else
+		mode = "super"
+		setGroups(targets, true)
+		report("SUPER ULTRA", before)
+	end
+	refreshModes()
+end)
+
+offButton.Activated:Connect(function()
+	mode = nil
+	setGroups(GROUPS, false)
+	refreshModes()
+	announceOff("Đã tắt hết chức năng")
+end)
+
+-- nút tắt treo máy ở góc trái trên (thấp xuống để nút của Roblox không che)
+do
+	local afkOff = button(afkScreen, "✕ Tắt treo máy", P(16, 70), P(140, 40))
+	afkOff.Activated:Connect(function()
+		setGroups({ afkGroup }, false)
+	end)
+end
+
+-- ===== TẠO CÁC HÀNG CÔNG TẮC =====
+local function makeRow(g, order)
+	local row = button(list, "", P(0, 0), UDim2.new(1, 0, 0, 44))
+	row.LayoutOrder = order
+	text(row, g.name, 13, CHU, P(10, 5), UDim2.new(1, -66, 0, 18), Enum.Font.GothamBold)
+	g.descLabel = text(row, "", 11, CHU_MO, P(10, 24), UDim2.new(1, -66, 0, 14))
+	local switch = frame(row, UDim2.new(1, -48, 0.5, -10), P(38, 20), THE2)
+	switch:FindFirstChildOfClass("UICorner").CornerRadius = UDim.new(1, 0)
+	local knob = frame(switch, P(2, 2), P(16, 16), CHU)
+	knob:FindFirstChildOfClass("UICorner").CornerRadius = UDim.new(1, 0)
+	g.row, g.switch, g.knob = row, switch, knob
+	g.key = khongDau(g.name .. " " .. (MO_TA[g.name] or ""))
+end
+
+for i, g in GROUPS do
+	g.on, g.token = false, 0
+	g.saved = {}
+	if not g.master then
+		makeRow(g, i)
+		g.row.Activated:Connect(function()
+			if g.needs and not g.on then
+				setGroups({ g.needs, g }, true)
+			else
+				setGroups({ g }, not g.on)
+			end
+		end)
+	end
+end
+themed(function()
+	for _, g in GROUPS do
+		paint(g)
+	end
+end)
+selectTab(1)
+
+-- vật mới xuất hiện trong game cũng được xử lý
+local function applyNew(obj)
+	local isUi = obj:IsDescendantOf(playerGui)
+	for _, g in GROUPS do
+		if g.on and g.apply and (g.ui or not isUi) then
+			pcall(g.apply, g, obj)
+		end
+	end
+end
+
+local function onAdded(obj)
+	for _, g in GROUPS do
+		if g.on and g.apply then
+			task.defer(applyNew, obj)
+			return
+		end
+	end
+end
+workspace.DescendantAdded:Connect(onAdded)
+Lighting.DescendantAdded:Connect(onAdded)
+SoundService.DescendantAdded:Connect(onAdded)
+playerGui.DescendantAdded:Connect(onAdded)
+
+-- ===== ĐẾM FPS =====
+local frames, last = 0, os.clock()
+local startTime = os.clock()
+local tongFps, soMau = 0, 0 -- mẫu cho "Tầm nhìn tự động"
+
+local function tierColor(value)
+	if value < FPS_THAP then
+		return MAU_DO
+	elseif value < FPS_CAO then
+		return MAU_VANG
+	end
+	return MAU_XANH
+end
+
+local function clockText(seconds)
+	local s = math.floor(seconds)
+	return string.format("%02d:%02d:%02d", math.floor(s / 3600), math.floor(s / 60) % 60, s % 60)
+end
+
+local function showStats()
+	local ping = math.floor(player:GetNetworkPing() * 1000 + 0.5)
+	local ok, ram = pcall(Stats.GetTotalMemoryUsageMb, Stats)
+	local ramMb = ok and math.floor(ram) .. " MB" or "?"
+	statusText.Text = fps .. " FPS · " .. ping .. " ms"
+	pingText.Text = ping .. " ms"
+	ramText.Text = ramMb
+	hudText.Text = fps .. " FPS  ·  " .. ping .. " ms  ·  " .. ramMb .. "  ·  " .. clockText(os.clock() - startTime)
+
+	local top, low = 60, nil
+	for _, value in history do
+		top = math.max(top, value)
+		if value > 0 and (not low or value < low) then low = value end
+	end
+	lowText.Text = low and low .. " FPS" or "--"
+	for i, bar in bars do
+		local value = history[i]
+		bar.Size = UDim2.new(1 / SO_COT, -2, 0, math.max(2, 40 * value / top))
+		bar.BackgroundColor3 = value == 0 and THE2 or tierColor(value)
+	end
+end
+
+RunService.RenderStepped:Connect(function()
+	frames += 1
+	local now = os.clock()
+	if now - last >= 0.5 then
+		fps = math.floor(frames / (now - last) + 0.5)
+		frames, last = 0, now
+		table.remove(history, 1)
+		table.insert(history, fps)
+		fpsButton.Text = fps .. "\nFPS"
+		bigFps.Text = tostring(fps)
+		if panel.Visible or hud.Visible then showStats() end
+
+		if autoGroup.on and not autoDone then
+			lowCount = fps < FPS_TU_DONG and lowCount + 1 or 0
+			if lowCount >= 10 then -- thấp liên tục khoảng 5 giây
+				autoDone = true
+				setGroups(pick(1), true)
+				toast("FPS thấp, đã tự bật Cơ bản")
+			end
+		end
+		if rangeGroup.on and farParts.on and not afk then
+			tongFps += fps
+			soMau += 1
+			if soMau >= 8 then -- xét lại mỗi khoảng 4 giây
+				local trungBinh = tongFps / soMau
+				local i = table.find(TAM_NHIN, khoangCach) or 3
+				if trungBinh < 35 and TAM_NHIN[i + 1] then
+					setDistance(TAM_NHIN[i + 1]) -- nhìn gần lại
+				elseif trungBinh > 55 and i > 1 then
+					setDistance(TAM_NHIN[i - 1]) -- nhìn xa ra
+				end
+				tongFps, soMau = 0, 0
+			end
+		end
+		if afk then
+			workspace.CurrentCamera.CameraType = Enum.CameraType.Scriptable
+			workspace.CurrentCamera.CFrame = AFK_CFRAME
+			afkClock.Text = clockText(now - afkStart)
+			afkFps.Text = fps .. " FPS"
+		end
+	end
+
+	-- từ FPS_CAO trở lên: cầu vồng
+	local color = tierColor(fps)
+	if cauVong and fps >= FPS_CAO then
+		color = Color3.fromHSV((now * 0.3) % 1, 0.8, 1)
+	end
+	fpsButton.TextColor3 = color
+	stroke.Color = color
+	glow.Color = color
+	bigFps.TextColor3 = color
+end)
